@@ -1,2 +1,4 @@
 upstream: OrcaSlicer/OrcaSlicer
 follow: releases
+release:
+  workflow: release.yml

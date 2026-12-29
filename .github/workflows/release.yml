@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+run-name: Release ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  DEPS: deps/build/arm64/OrcaSlicer_dep
+  MACOS_TARGET: "10.15"
+
+jobs:
+  deps:
+    name: Build the dependencies
+    if: github.ref_type == 'tag'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: ${{ env.DEPS }}
+          key: deps-${{ env.ARCH }}-${{ hashFiles('deps/**') }}
+      - uses: lukka/get-cmake@latest
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          cmakeVersion: "~4.3.0"
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          brew install automake texinfo libtool pkgconf yasm nasm
+          ./build_release_macos.sh -d -x -j 3 -a "$ARCH" -t "$MACOS_TARGET"
+
+  app:
+    name: Build and publish the app
+    needs: deps
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.DEPS }}
+          key: deps-${{ env.ARCH }}-${{ hashFiles('deps/**') }}
+          fail-on-cache-miss: true
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+      - name: Build and test
+        run: |
+          brew install libtool
+          ./build_release_macos.sh -s -x -T -j 3 -a "$ARCH" -t "$MACOS_TARGET"
+      - name: Package
+        run: |
+          source scripts/retry.sh
+          source scripts/create_dmg.sh
+          app="build/$ARCH/OrcaSlicer/OrcaSlicer.app"
+          ./scripts/build_preset_cache.sh -b "build/$ARCH" "$app/Contents/Resources/profiles"
+          mkdir dmg
+          mv "$app" dmg/
+          ln -s /Applications dmg/Applications
+          create_dmg OrcaSlicer dmg "OrcaSlicer_Mac_${ARCH}_$GITHUB_REF_NAME.dmg"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" ./*.dmg --verify-tag --title "$GITHUB_REF_NAME" --notes "OrcaSlicer with the patches in \`.spork\`."

@@ -1,0 +1,4 @@
+tag: v2.5.2
+commit: f92a7c065c5718b8ef1baac1cd704df2911238f4
+patches:
+- skip-print-dialog

@@ -1,0 +1,1 @@
+Let a printer agent plugin show its own Print and Send windows. OrcaSlicer then skips its dialogs and gives the sliced plate to the agent. Upstream PR: https://github.com/OrcaSlicer/OrcaSlicer/pull/16709

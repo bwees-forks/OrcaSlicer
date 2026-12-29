@@ -1,0 +1,405 @@
+diff --git a/docs/HLSD/printer-agent.md b/docs/HLSD/printer-agent.md
+index 7062fab966ffe965a14155b7b4b6dcf32606a614..499639d5b06aca599ed277c69bb37441c57994a9 100644
+--- a/docs/HLSD/printer-agent.md
++++ b/docs/HLSD/printer-agent.md
+@@ -199,6 +199,23 @@ The Python camera binding exposes HTTP, HTTPS, RTSP, and HTTP-snapshot modes. We
+ built-in C++ camera mode, but is not exposed as a Python mode because the current Python capability
+ does not provide the corresponding cloud signaling-channel contract.
+ 
++## Agent-owned print UI
++
++`print_dialog_mode()` and `send_dialog_mode()` return a `DialogMode` saying who shows the window
++for Print and for Send. Both default to `DialogMode::orca`, which keeps `SelectMachineDialog` and
++`SendToPrinterDialog`.
++
++An agent returns `DialogMode::takeover` (Python: `orca.printer_agent.DialogMode.Takeover`) when it
++shows its own window, for example to pick a printer on a print-farm server. Print plate and Print all
++then skip `SelectMachineDialog` when `print_dialog_mode()` is takeover, and Send and Send all skip
++`SendToPrinterDialog` when `send_dialog_mode()` is takeover. The plater exports the plate `.gcode.3mf` the same way the dialogs do and queues
++`PrinterAgentHandoffJob` on the plater worker, which calls `start_local_print` (Print) or
++`start_send_gcode_to_sdcard` (Send) once, with `connection_type` `"lan"`, a 1-based `plate_index`
++(0 for all plates), the selected machine's `dev_id` if there is one, and no AMS mapping. There is no
++LAN pre-flight, storage check, or switch to the Device tab, because the agent owns those decisions.
++Progress reported through `update_fn` drives the plater's progress notification, and its cancel
++button reaches the agent through `cancel_fn`.
++
+ ## Camera playback boundary
+ 
+ The camera stream mode describes how a stream is obtained; it does not by itself define ownership of
+diff --git a/localization/i18n/list.txt b/localization/i18n/list.txt
+index a6ad37024ab9a356e06ee6b2bee8bcfdf97238fe..cd0a38fb642befc195796319ba62221ecf0e50a4 100644
+--- a/localization/i18n/list.txt
++++ b/localization/i18n/list.txt
+@@ -117,6 +117,7 @@ src/slic3r/GUI/Jobs/RotoptimizeJob.hpp
+ src/slic3r/GUI/Jobs/BindJob.cpp
+ src/slic3r/GUI/Jobs/PrintJob.cpp
+ src/slic3r/GUI/Jobs/SendJob.cpp
++src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.cpp
+ src/slic3r/GUI/Jobs/EmbossJob.cpp
+ src/slic3r/GUI/Jobs/PlaterWorker.hpp
+ src/slic3r/GUI/ThermalPreconditioningDialog.cpp
+diff --git a/src/slic3r/CMakeLists.txt b/src/slic3r/CMakeLists.txt
+index 9194682bc1d83a976f48ac5a731003e3ce7d97f3..6356dc84dbf822390871f86ca215ae9f4f6d05a7 100644
+--- a/src/slic3r/CMakeLists.txt
++++ b/src/slic3r/CMakeLists.txt
+@@ -344,6 +344,8 @@ set(SLIC3R_GUI_SOURCES
+     GUI/Jobs/PlaterWorker.hpp
+     GUI/Jobs/PrintJob.cpp
+     GUI/Jobs/PrintJob.hpp
++    GUI/Jobs/PrinterAgentHandoffJob.cpp
++    GUI/Jobs/PrinterAgentHandoffJob.hpp
+     GUI/Jobs/ProgressIndicator.hpp
+     GUI/Jobs/RotoptimizeJob.cpp
+     GUI/Jobs/RotoptimizeJob.hpp
+diff --git a/src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.cpp b/src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b313cb8d77d33121e2949e2a517d6cc2da93b4e
+--- /dev/null
++++ b/src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.cpp
+@@ -0,0 +1,51 @@
++#include "PrinterAgentHandoffJob.hpp"
++
++#include "slic3r/GUI/GUI.hpp"
++#include "slic3r/GUI/GUI_App.hpp"
++#include "slic3r/GUI/I18N.hpp"
++#include "slic3r/GUI/Plater.hpp"
++#include "slic3r/GUI/format.hpp"
++#include "slic3r/Utils/NetworkAgent.hpp"
++#include "slic3r/Utils/bambu_networking.hpp"
++
++#include <exception>
++#include <string>
++#include <utility>
++
++namespace Slic3r { namespace GUI {
++
++PrinterAgentHandoffJob::PrinterAgentHandoffJob(Action action, PrintParams params)
++    : m_action(action), m_params(std::move(params))
++{}
++
++void PrinterAgentHandoffJob::process(Ctl& ctl)
++{
++    const std::string msg = m_action == Action::print ? _u8L("Sending print job over LAN") : _u8L("Sending G-code file over LAN");
++    ctl.update_status(0, msg);
++
++    NetworkAgent* agent = wxGetApp().getAgent();
++    if (!agent) {
++        m_result = -1;
++        return;
++    }
++
++    auto update_fn = [&ctl, &msg](int stage, int code, std::string info) {
++        if (stage == SendingPrintJobStage::PrintingStageUpload && code >= 0 && code <= 100)
++            ctl.update_status(code, info.empty() ? msg : msg + format("(%s)", info));
++        else if (stage == SendingPrintJobStage::PrintingStageFinished)
++            ctl.update_status(100, msg);
++    };
++    auto cancel_fn = [&ctl]() { return ctl.was_canceled(); };
++
++    m_result = m_action == Action::print ? agent->start_local_print(m_params, update_fn, cancel_fn) :
++                                           agent->start_send_gcode_to_sdcard(m_params, update_fn, cancel_fn, nullptr);
++}
++
++void PrinterAgentHandoffJob::finalize(bool canceled, std::exception_ptr& eptr)
++{
++    if (canceled || eptr || m_result >= 0 || m_result == BAMBU_NETWORK_ERR_CANCELED)
++        return;
++    show_error(wxGetApp().plater(), _L("Failed to send the print job. Please try again."));
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.hpp b/src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a4d5ad26f3cebcdac40f616d0efc594a0997aae
+--- /dev/null
++++ b/src/slic3r/GUI/Jobs/PrinterAgentHandoffJob.hpp
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include "Job.hpp"
++#include "slic3r/Utils/bambu_networking.hpp"
++
++#include <exception>
++
++namespace Slic3r { namespace GUI {
++
++// Hands a sliced plate to a printer agent that shows its own print and send UI, so none of the
++// storage, LAN or device-tab handling of PrintJob and SendJob applies.
++class PrinterAgentHandoffJob : public Job
++{
++public:
++    enum class Action { print, send };
++
++    PrinterAgentHandoffJob(Action action, PrintParams params);
++
++    void process(Ctl& ctl) override;
++    void finalize(bool canceled, std::exception_ptr& eptr) override;
++
++private:
++    Action      m_action;
++    PrintParams m_params;
++    int         m_result = 0;
++};
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
+index cb453863ec4bbcc87890f251e952bb38b7e08531..703a32c2f02ffbd25e07b3fa27b8bfa759aa86bb 100644
+--- a/src/slic3r/GUI/Plater.cpp
++++ b/src/slic3r/GUI/Plater.cpp
+@@ -227,6 +227,7 @@
+ #include "Jobs/SLAImportJob.hpp"
+ #include "Jobs/SLAImportDialog.hpp"
+ #include "Jobs/PrintJob.hpp"
++#include "Jobs/PrinterAgentHandoffJob.hpp"
+ #include "Jobs/NotificationProgressIndicator.hpp"
+ #include "Jobs/PlaterWorker.hpp"
+ #include "Jobs/BoostThreadWorker.hpp"
+@@ -7668,6 +7669,8 @@ struct Plater::priv
+     void on_action_slice_all(SimpleEvent&);
+     void on_action_print_plate(SimpleEvent&);
+     void open_machine_select_dialog(int plate_idx, PrintFromType print_type = PrintFromType::FROM_NORMAL);
++    // False when the live printer agent leaves printer selection to Orca's dialogs.
++    bool hand_off_to_printer_agent(int plate_idx, PrinterAgentHandoffJob::Action action);
+     void on_action_print_all(SimpleEvent&);
+     void on_action_export_gcode(SimpleEvent&);
+     void on_action_send_gcode(SimpleEvent&);
+@@ -13850,7 +13853,9 @@ void Plater::priv::on_action_print_plate(SimpleEvent&)
+ 
+     PresetBundle& preset_bundle = *wxGetApp().preset_bundle;
+     if (preset_bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents")) {
+-        open_machine_select_dialog(partplate_list.get_curr_plate_index());
++        const int plate_idx = partplate_list.get_curr_plate_index();
++        if (!hand_off_to_printer_agent(plate_idx, PrinterAgentHandoffJob::Action::print))
++            open_machine_select_dialog(plate_idx);
+     } else {
+         q->send_gcode_legacy(PLATE_CURRENT_IDX, nullptr);
+     }
+@@ -13866,6 +13871,47 @@ void Plater::priv::open_machine_select_dialog(int plate_idx, PrintFromType print
+     m_select_machine_dlg->ShowModal();
+ }
+ 
++bool Plater::priv::hand_off_to_printer_agent(int plate_idx, PrinterAgentHandoffJob::Action action)
++{
++    NetworkAgent* agent = wxGetApp().getAgent();
++    if (!agent)
++        return false;
++    const DialogMode mode = action == PrinterAgentHandoffJob::Action::print ? agent->print_dialog_mode() : agent->send_dialog_mode();
++    if (mode != DialogMode::takeover)
++        return false;
++
++    PartPlate* plate = partplate_list.get_curr_plate();
++    const bool use_exported_file = q->using_exported_file();
++    if (!use_exported_file && (!plate->is_valid_gcode_file() || q->send_gcode(plate_idx) < 0)) {
++        show_error(q, _L("Abnormal print file data. Please slice again"));
++        return true;
++    }
++
++    const bool all_plates = plate_idx == PLATE_ALL_IDX;
++    wxString project_name = q->get_export_gcode_filename("", true, all_plates);
++    if (project_name.empty())
++        project_name = _L("Untitled");
++
++    PrintParams params{};
++    if (DeviceManager* dev = wxGetApp().getDeviceManager())
++        if (MachineObject* obj = dev->get_selected_machine())
++            params.dev_id = obj->get_dev_id();
++    params.project_name = filter_characters(into_u8(project_name), "<>[]:/\\|?*\"");
++    if (action == PrinterAgentHandoffJob::Action::send)
++        params.project_name += ".gcode.3mf";
++    params.filename = use_exported_file ? q->get_3mf_filename() : m_print_job_data._3mf_path.string();
++    // 0 stands for every plate in the file.
++    params.plate_index = all_plates ? 0 : plate_idx + 1;
++    params.connection_type = "lan";
++    params.print_type = "from_normal";
++    params.task_bed_type = bed_type_to_gcode_string(plate->get_bed_type(true));
++    params.task_bed_leveling = true;
++    params.task_layer_inspect = true;
++
++    queue_job(m_worker, std::make_unique<PrinterAgentHandoffJob>(action, std::move(params)));
++    return true;
++}
++
+ void Plater::priv::on_action_send_to_multi_machine(SimpleEvent&)
+ {
+     if (!m_send_multi_dlg)
+@@ -13944,6 +13990,9 @@ int Plater::priv::update_print_required_data(Slic3r::DynamicPrintConfig config,
+ 
+ void Plater::priv::on_action_send_to_printer(bool isall)
+ {
++    if (hand_off_to_printer_agent(isall ? PLATE_ALL_IDX : partplate_list.get_curr_plate_index(), PrinterAgentHandoffJob::Action::send))
++        return;
++
+ 	if (!m_send_to_sdcard_dlg) m_send_to_sdcard_dlg = new SendToPrinterDialog(q);
+     if (isall) {
+         m_send_to_sdcard_dlg->prepare(PLATE_ALL_IDX);
+@@ -13973,7 +14022,8 @@ void Plater::priv::on_action_print_all(SimpleEvent&)
+ 
+     PresetBundle& preset_bundle = *wxGetApp().preset_bundle;
+     if (preset_bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents")) {
+-        open_machine_select_dialog(PLATE_ALL_IDX);
++        if (!hand_off_to_printer_agent(PLATE_ALL_IDX, PrinterAgentHandoffJob::Action::print))
++            open_machine_select_dialog(PLATE_ALL_IDX);
+     } else {
+         q->send_gcode_legacy(PLATE_ALL_IDX, nullptr);
+     }
+diff --git a/src/slic3r/Utils/IPrinterAgent.hpp b/src/slic3r/Utils/IPrinterAgent.hpp
+index 293b0af2b87a71a326c8d468256e9fa1a1bd1143..a8e434862d29b029d9333ac8b63c29eb6cb346a9 100644
+--- a/src/slic3r/Utils/IPrinterAgent.hpp
++++ b/src/slic3r/Utils/IPrinterAgent.hpp
+@@ -68,6 +68,12 @@ enum class CameraStreamMode {
+     http_snapshot // HTTP endpoint returning one image per request
+ };
+ 
++// Who shows the window that opens when the user presses Print or Send.
++enum class DialogMode {
++    orca = 0, // Orca's printer selection dialog
++    takeover  // The agent's own window; Orca skips its dialog and hands over the sliced plate
++};
++
+ /**
+  * IPrinterAgent - Interface for printer operations.
+  *
+@@ -385,6 +391,18 @@ public:
+      */
+     virtual int start_sdcard_print(PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn) = 0;
+ 
++    /**
++     * Who shows the print window. With DialogMode::takeover, Print skips SelectMachineDialog and
++     * passes the sliced plate straight to start_local_print.
++     */
++    virtual DialogMode print_dialog_mode() const { return DialogMode::orca; }
++
++    /**
++     * Who shows the send window. With DialogMode::takeover, Send skips SendToPrinterDialog and
++     * passes the sliced plate straight to start_send_gcode_to_sdcard.
++     */
++    virtual DialogMode send_dialog_mode() const { return DialogMode::orca; }
++
+     // ========================================================================
+     // Callback Registration
+     // ========================================================================
+diff --git a/src/slic3r/Utils/NetworkAgent.cpp b/src/slic3r/Utils/NetworkAgent.cpp
+index 576e98313458b92ce92f05cf8fa08275c78d9846..283f2cbbe631bb847c7fadb50bc2e6a94ae142f2 100644
+--- a/src/slic3r/Utils/NetworkAgent.cpp
++++ b/src/slic3r/Utils/NetworkAgent.cpp
+@@ -1072,6 +1072,20 @@ int NetworkAgent::start_sdcard_print(PrintParams params, OnUpdateStatusFn update
+     return -1;
+ }
+ 
++DialogMode NetworkAgent::print_dialog_mode() const
++{
++    if (m_printer_agent)
++        return m_printer_agent->print_dialog_mode();
++    return DialogMode::orca;
++}
++
++DialogMode NetworkAgent::send_dialog_mode() const
++{
++    if (m_printer_agent)
++        return m_printer_agent->send_dialog_mode();
++    return DialogMode::orca;
++}
++
+ FilamentSyncMode NetworkAgent::get_filament_sync_mode() const
+ {
+     if (m_printer_agent)
+diff --git a/src/slic3r/Utils/NetworkAgent.hpp b/src/slic3r/Utils/NetworkAgent.hpp
+index 7a141fa0d4c5190085fa8e4bfb97b33faef40b9b..7b81b0458474aa77b1011a2203b3bf8a7b242275 100644
+--- a/src/slic3r/Utils/NetworkAgent.hpp
++++ b/src/slic3r/Utils/NetworkAgent.hpp
+@@ -187,6 +187,8 @@ public:
+     int start_send_gcode_to_sdcard(PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn, OnWaitFn wait_fn);
+     int start_local_print(PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn);
+     int start_sdcard_print(PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn);
++    DialogMode print_dialog_mode() const;
++    DialogMode send_dialog_mode() const;
+     FilamentSyncMode get_filament_sync_mode() const;
+     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull);
+     CameraStreamMode get_camera_stream_mode() const;
+diff --git a/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapability.cpp b/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapability.cpp
+index eac19199bf203fda30b5cf9de79ca05df013d7b7..744bfa58c863ac7bec732f68af5def2ab2ecfca2 100644
+--- a/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapability.cpp
++++ b/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapability.cpp
+@@ -36,6 +36,11 @@ void PrinterAgentPluginCapability::RegisterBindings(pybind11::module_& module)
+         .value("RTSP", CameraStreamMode::rtsp)
+         .export_values();
+ 
++    py::enum_<DialogMode>(printer_agent_module, "DialogMode")
++        .value("Orca", DialogMode::orca)
++        .value("Takeover", DialogMode::takeover)
++        .export_values();
++
+     py::class_<AgentInfo>(printer_agent_module, "AgentInfo")
+         .def(py::init<>())
+         .def(py::init([](std::string id, std::string name, std::string version, std::string description) {
+@@ -137,6 +142,8 @@ void PrinterAgentPluginCapability::RegisterBindings(pybind11::module_& module)
+         .def("set_user_selected_machine", &PrinterAgentPluginCapability::set_user_selected_machine)
+         .def("start_send_gcode_to_sdcard", &PrinterAgentPluginCapability::start_send_gcode_to_sdcard)
+         .def("start_local_print", &PrinterAgentPluginCapability::start_local_print)
++        .def("print_dialog_mode", &PrinterAgentPluginCapability::print_dialog_mode)
++        .def("send_dialog_mode", &PrinterAgentPluginCapability::send_dialog_mode)
+         .def("get_filament_sync_mode", &PrinterAgentPluginCapability::get_filament_sync_mode)
+         .def("get_camera_stream_mode", &PrinterAgentPluginCapability::get_camera_stream_mode)
+         .def("fetch_filament_info", &PrinterAgentPluginCapability::fetch_filament_info)
+diff --git a/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapabilityTrampoline.hpp b/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapabilityTrampoline.hpp
+index 18c0dbf1b259a6b9c1e5770e70633134b3b00a5f..89e9765f847310837188e123c7520c4ec4b4ece1 100644
+--- a/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapabilityTrampoline.hpp
++++ b/src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapabilityTrampoline.hpp
+@@ -177,6 +177,16 @@ public:
+         ORCA_PY_AGENT_OVERRIDE(int, start_local_print, params, update_fn, cancel_fn);
+     }
+ 
++    DialogMode print_dialog_mode() const override
++    {
++        ORCA_PY_AGENT_OVERRIDE_DEFAULT(DialogMode, print_dialog_mode);
++    }
++
++    DialogMode send_dialog_mode() const override
++    {
++        ORCA_PY_AGENT_OVERRIDE_DEFAULT(DialogMode, send_dialog_mode);
++    }
++
+     FilamentSyncMode get_filament_sync_mode() const override
+     {
+         ORCA_PY_AGENT_OVERRIDE_DEFAULT(FilamentSyncMode, get_filament_sync_mode);
+diff --git a/tests/slic3rutils/test_plugin_printer_agent.cpp b/tests/slic3rutils/test_plugin_printer_agent.cpp
+index 717ea759b2b27cdbce23b031f7bdd1cf3b4b4b8f..e689f1f801200335b8acdfbaf9ea2f8c58b16a43 100644
+--- a/tests/slic3rutils/test_plugin_printer_agent.cpp
++++ b/tests/slic3rutils/test_plugin_printer_agent.cpp
+@@ -69,7 +69,8 @@ Agent make_agent(const std::string& body)
+ 
+ // One operation per return type and dispatch shape; the rest share their macro.
+ const std::string OPERATIONS[] = {"get_agent_info", "disconnect_printer", "start_discovery", "get_user_selected_machine",
+-                                  "get_filament_sync_mode", "install_device_cert", "start_local_print", "request_bind_ticket"};
++                                  "get_filament_sync_mode", "install_device_cert", "start_local_print", "request_bind_ticket",
++                                  "print_dialog_mode", "send_dialog_mode"};
+ 
+ // What NetworkAgent answers when no printer agent is set.
+ void check_answers_like_no_agent(IPrinterAgent& agent)
+@@ -81,6 +82,8 @@ void check_answers_like_no_agent(IPrinterAgent& agent)
+     CHECK_FALSE(agent.start_discovery(true, false));
+     CHECK(agent.get_user_selected_machine().empty());
+     CHECK(agent.get_filament_sync_mode() == FilamentSyncMode::none);
++    CHECK(agent.print_dialog_mode() == DialogMode::orca);
++    CHECK(agent.send_dialog_mode() == DialogMode::orca);
+     CHECK_NOTHROW(agent.install_device_cert("dev", true));
+     CHECK(agent.start_local_print(PrintParams{}, nullptr, nullptr) == -1);
+     CHECK(agent.request_bind_ticket(&ticket) == -1);
+@@ -167,6 +170,8 @@ TEST_CASE("A working printer agent's answers reach the host unchanged", "[Plugin
+                             "    def start_discovery(self, start, sending): return start and not sending\n"
+                             "    def get_user_selected_machine(self): return 'machine'\n"
+                             "    def get_filament_sync_mode(self): return orca.printer_agent.FilamentSyncMode.Pull\n"
++                            "    def print_dialog_mode(self): return orca.printer_agent.DialogMode.Takeover\n"
++                            "    def send_dialog_mode(self): return orca.printer_agent.DialogMode.Takeover\n"
+                             "    def request_bind_ticket(self): return (3, 'ticket')\n"
+                             "    def bind_detect(self, dev_ip, sec_link, detect):\n"
+                             "        detect.dev_id = dev_ip\n"
+@@ -181,6 +186,8 @@ TEST_CASE("A working printer agent's answers reach the host unchanged", "[Plugin
+     CHECK(agent->start_discovery(true, false));
+     CHECK(agent->get_user_selected_machine() == "machine");
+     CHECK(agent->get_filament_sync_mode() == FilamentSyncMode::pull);
++    CHECK(agent->print_dialog_mode() == DialogMode::takeover);
++    CHECK(agent->send_dialog_mode() == DialogMode::takeover);
+     CHECK(agent->request_bind_ticket(&ticket) == 3);
+     CHECK(ticket == "ticket");
+     CHECK(agent->bind_detect("192.168.0.2", "secure", detect) == 0);

@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: cache
         with:
           path: ${{ env.DEPS }}
@@ -34,6 +34,11 @@ jobs:
         run: |
           brew install automake texinfo libtool pkgconf yasm nasm
           ./build_release_macos.sh -d -x -j 3 -a "$ARCH" -t "$MACOS_TARGET"
+      - uses: actions/cache/save@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.DEPS }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   app:
     name: Build and publish the app
